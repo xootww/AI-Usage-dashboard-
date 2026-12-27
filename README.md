@@ -10,7 +10,8 @@
 - `worker/`：Cloudflare Worker + KV（`https://usage.xoooo.me`）
   - `/api/cards/voronoi.svg`、`/api/cards/week.svg`：動態 SVG（對 Discord / Slack / Telegram 爬蟲自動回傳 2× PNG）
   - `/api/cards/voronoi.png`、`/api/cards/week.png`：直連 2× 暗色 PNG
-  - `/api/ingest`、`/api/ingest/png/{voronoi|week}`：Bearer Token 驗證寫入端點
+  - 支援 `?range=` 參數：`all`（預設）、`30d`（一個月 / `month` / `1m`）、`7d`（7 天 / `week`）、`1d`（1 天 / `day` / `today`）
+  - `/api/ingest`、`/api/ingest/png/{key}`：Bearer Token 驗證寫入端點
 - `collector/`：本機收集與上報腳本（掃描 Claude Code、Codex、Antigravity 與 `gh` commit 數；不傳對話內容）
 - `profile/`：GitHub Profile README 與磚牆技能徽章腳本
 

@@ -617,16 +617,17 @@ function summarizeSession(events, prices, nowMs) {
 }
 
 function loadLedger() {
-  if (!fs.existsSync(LEDGER_PATH)) return { version: 1, sessions: {}, voronoiLayout: null };
+  if (!fs.existsSync(LEDGER_PATH)) return { version: 1, sessions: {}, voronoiLayout: null, voronoiLayouts: {} };
   try {
     const parsed = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
     return {
       version: 1,
       sessions: parsed.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {},
       voronoiLayout: parsed.voronoiLayout || null,
+      voronoiLayouts: parsed.voronoiLayouts && typeof parsed.voronoiLayouts === "object" ? parsed.voronoiLayouts : {},
     };
   } catch {
-    return { version: 1, sessions: {}, voronoiLayout: null };
+    return { version: 1, sessions: {}, voronoiLayout: null, voronoiLayouts: {} };
   }
 }
 
@@ -730,52 +731,99 @@ async function main() {
   }
 
   // Aggregate across all persisted sessions (deleted logs stay counted!)
-  const modelTotals = new Map();
-  const dayTotals = new Map();
-  const sourceStats = {};
-  let totalTokens = 0;
-  let totalCostUSD = 0;
-
-  for (const sess of Object.values(ledger.sessions)) {
-    const st = (sourceStats[sess.agent] ||= { sessions: 0, tokens: 0 });
-    st.sessions++;
-    for (const [date, d] of Object.entries(sess.days || {})) {
-      totalTokens += d.totalTokens || 0;
-      totalCostUSD += d.costUSD || 0;
-      st.tokens += d.totalTokens || 0;
-      dayTotals.set(date, (dayTotals.get(date) || 0) + (d.totalTokens || 0));
-      for (const [m, tok] of Object.entries(d.models || {})) {
-        if (tok > 0) modelTotals.set(m, (modelTotals.get(m) || 0) + tok);
+  function aggregateWindow(minDate = null, maxDate = null) {
+    const mTotals = new Map();
+    const dTotals = new Map();
+    const sStats = {};
+    let tokSum = 0;
+    let costSum = 0;
+    for (const sess of Object.values(ledger.sessions)) {
+      let sessTok = 0;
+      for (const [date, d] of Object.entries(sess.days || {})) {
+        if (minDate && date < minDate) continue;
+        if (maxDate && date > maxDate) continue;
+        const dt = d.totalTokens || 0;
+        if (dt <= 0 && !(d.costUSD > 0)) continue;
+        tokSum += dt;
+        costSum += d.costUSD || 0;
+        sessTok += dt;
+        dTotals.set(date, (dTotals.get(date) || 0) + dt);
+        for (const [m, tok] of Object.entries(d.models || {})) {
+          if (tok > 0) mTotals.set(m, (mTotals.get(m) || 0) + tok);
+        }
+      }
+      if (sessTok > 0) {
+        const st = (sStats[sess.agent] ||= { sessions: 0, tokens: 0 });
+        st.sessions++;
+        st.tokens += sessTok;
       }
     }
+    const active = [...dTotals.values()].filter((v) => v > 0).length;
+    const models = [...mTotals.entries()]
+      .map(([model, tokens]) => ({ model, tokens }))
+      .sort((a, b) => b.tokens - a.tokens || a.model.localeCompare(b.model));
+    const modelCount = models.filter((m) => m.model !== "other").length;
+    return {
+      totals: {
+        totalTokens: tokSum,
+        apiEquivalentCostUSD: Number(costSum.toFixed(2)),
+        activeDays: active,
+        modelCount,
+      },
+      topModels: models,
+      dayTotals: dTotals,
+      sourceStats: sStats,
+    };
   }
 
-  const activeDays = [...dayTotals.values()].filter((v) => v > 0).length;
-  const topModels = [...modelTotals.entries()]
-    .map(([model, tokens]) => ({ model, tokens }))
-    .sort((a, b) => b.tokens - a.tokens || a.model.localeCompare(b.model));
-  const namedModelCount = topModels.filter((m) => m.model !== "other").length;
+  const allAgg = aggregateWindow();
+  const { totalTokens } = allAgg.totals;
+  const topModels = allAgg.topModels;
+  const dayTotals = allAgg.dayTotals;
+  const sourceStats = allAgg.sourceStats;
 
   const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
-  const weekDates = Array.from({ length: 8 }, (_, i) => new Date(todayMs + (i - 7) * DAY_MS).toISOString().slice(0, 10));
+  const dates30 = Array.from({ length: 30 }, (_, i) => new Date(todayMs + (i - 29) * DAY_MS).toISOString().slice(0, 10));
+  const weekDates = dates30.slice(-8);
   const weekTokens = weekDates.map((d) => dayTotals.get(d) || 0);
+  const tokens30 = dates30.map((d) => dayTotals.get(d) || 0);
+
   const gh = fetchGithubCommits(todayStr);
   const weekCommits = weekDates.map((d) => gh.byDate.get(d) || 0);
+  const commits30 = dates30.map((d) => gh.byDate.get(d) || 0);
 
-  const layout = optimizeVoronoiLayout(totalTokens, topModels, ledger.voronoiLayout, 400);
+  const layout = optimizeVoronoiLayout(totalTokens, topModels, ledger.voronoiLayouts.all || ledger.voronoiLayout, 400);
   ledger.voronoiLayout = layout;
+  ledger.voronoiLayouts.all = layout;
+
+  const ranges = {};
+  const rangeDefs = [
+    ["30d", dates30[0], todayStr],
+    ["7d", dates30[dates30.length - 7], todayStr],
+    ["1d", todayStr, todayStr],
+  ];
+  for (const [key, from, to] of rangeDefs) {
+    const agg = aggregateWindow(from, to);
+    const subLayout = agg.totals.totalTokens > 0
+      ? optimizeVoronoiLayout(agg.totals.totalTokens, agg.topModels, ledger.voronoiLayouts[key] || null, 250)
+      : null;
+    if (subLayout) ledger.voronoiLayouts[key] = subLayout;
+    ranges[key] = {
+      from,
+      to,
+      totals: agg.totals,
+      topModels: agg.topModels.slice(0, 64),
+      ...(subLayout ? { layout: subLayout } : {}),
+    };
+  }
+
   saveLedger(ledger);
 
   const payload = {
     version: 1,
     updatedAt: nowMs,
     todayAtSource: todayStr,
-    totals: {
-      totalTokens,
-      apiEquivalentCostUSD: Number(totalCostUSD.toFixed(2)),
-      activeDays,
-      modelCount: namedModelCount,
-    },
+    totals: allAgg.totals,
     topModels: topModels.slice(0, 64),
     week: {
       dates: weekDates,
@@ -783,6 +831,13 @@ async function main() {
       commits: weekCommits,
       commitAvgAllTime: Number(gh.commitAvgAllTime.toFixed(3)),
     },
+    daily30: {
+      dates: dates30,
+      tokens: tokens30,
+      commits: commits30,
+      commitAvgAllTime: Number(gh.commitAvgAllTime.toFixed(3)),
+    },
+    ranges,
     layout,
     sources: sourceStats,
   };
@@ -790,12 +845,15 @@ async function main() {
   console.log("=== Summary ===");
   console.log("Today:", todayStr);
   console.log("Sources:", JSON.stringify(sourceStats));
-  console.log("Totals:", JSON.stringify(payload.totals));
+  console.log("Totals (all):", JSON.stringify(payload.totals));
+  console.log("Totals (30d):", JSON.stringify(ranges["30d"].totals));
+  console.log("Totals (7d): ", JSON.stringify(ranges["7d"].totals));
+  console.log("Totals (1d): ", JSON.stringify(ranges["1d"].totals));
   console.log("Top 10 models:", topModels.slice(0, 10).map((m) => `${m.model}: ${(m.tokens / 1e6).toFixed(1)}M`).join(", "));
   console.log("Week dates:", weekDates.join(", "));
   console.log("Week tokens (M):", weekTokens.map((t) => (t / 1e6).toFixed(1)).join(", "));
   console.log("Week commits:", weekCommits.join(", "), "| all-time active avg:", payload.week.commitAvgAllTime);
-  console.log("Voronoi seed:", layout?.seed, "score:", layout?.chosenScore);
+  console.log("Voronoi seed (all):", layout?.seed, "score:", layout?.chosenScore);
 
   if (DRY_RUN) {
     fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -835,8 +893,7 @@ async function main() {
   // Render crisp 2x Retina PNGs locally and upload to Worker so Discord embeds work seamlessly.
   if (result.svgs) {
     const baseUrl = ingestUrl.replace(/\/api\/ingest.*$/, "");
-    for (const name of ["voronoi", "week"]) {
-      const svg = result.svgs[name];
+    for (const [name, svg] of Object.entries(result.svgs)) {
       if (!svg) continue;
       const pngBytes = renderCardPng(svg, "dark");
       const putRes = await fetch(`${baseUrl}/api/ingest/png/${name}`, {

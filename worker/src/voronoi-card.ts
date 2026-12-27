@@ -1,5 +1,5 @@
 import { CARD_FONT, CARD_MONO, cardStat, cardStyle, formatTokens, placeholderCard, xmlEscape } from "./card-svg";
-import type { UsageStatsPayload, VoronoiLayoutData } from "./types";
+import type { RangeKey, UsageStatsPayload, UsageTotals, VoronoiLayoutData } from "./types";
 import { MH, MW, MX, MY, buildSolved, centroid, refit, solveFallback, type Point, type Polygon, type ShareCell } from "./voronoi-solve";
 
 const TOP_MODELS = 7;
@@ -11,6 +11,20 @@ const SMALL_SHARE_PCT = 5;
 const LEGEND_X = 540;
 const LEGEND_RIGHT = 752;
 const SWATCH = 14;
+
+const RANGE_SUBTITLE: Record<RangeKey, string> = {
+  all: "AREA = SHARE OF TOKENS",
+  "30d": "AREA = SHARE OF TOKENS  ·  LAST 30 DAYS",
+  "7d": "AREA = SHARE OF TOKENS  ·  LAST 7 DAYS",
+  "1d": "AREA = SHARE OF TOKENS  ·  TODAY",
+};
+
+const RANGE_EMPTY_LABEL: Record<RangeKey, string> = {
+  all: "TOKEN USAGE",
+  "30d": "TOKEN USAGE (30D)",
+  "7d": "TOKEN USAGE (7D)",
+  "1d": "TOKEN USAGE (TODAY)",
+};
 
 const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
 
@@ -100,28 +114,43 @@ function layoutMatches(layout: VoronoiLayoutData | undefined, cells: ShareCell[]
   return cells.every((c) => layout.cells.some((l) => l.model === c.model));
 }
 
-export function renderVoronoiCard(stats: UsageStatsPayload | null): string {
-  if (!stats || !stats.totals || !stats.topModels?.length) {
-    return placeholderCard("TOKEN USAGE", "Waiting for first telemetry report...");
+function resolveRangeSlice(
+  stats: UsageStatsPayload,
+  range: RangeKey,
+): { totals: UsageTotals; topModels: ShareCell[]; layout?: VoronoiLayoutData } | null {
+  if (range === "all") {
+    return { totals: stats.totals, topModels: stats.topModels, layout: stats.layout };
+  }
+  const sub = stats.ranges?.[range];
+  if (!sub) return null;
+  return { totals: sub.totals, topModels: sub.topModels, layout: sub.layout };
+}
+
+export function renderVoronoiCard(stats: UsageStatsPayload | null, range: RangeKey = "all"): string {
+  if (!stats || !stats.totals) {
+    return placeholderCard(RANGE_EMPTY_LABEL[range], "Waiting for first telemetry report...");
   }
 
-  const { totals } = stats;
-  const rawCells = shareCells(totals.totalTokens, stats.topModels);
+  const slice = resolveRangeSlice(stats, range);
+  if (!slice) {
+    return placeholderCard(RANGE_EMPTY_LABEL[range], `Range "${range}" not available yet — run collector to update.`);
+  }
+
+  const { totals, topModels, layout } = slice;
+  const rawCells = shareCells(totals.totalTokens, topModels);
   if (!rawCells.length) {
-    return placeholderCard("TOKEN USAGE", "No model usage data yet.");
+    return placeholderCard(RANGE_EMPTY_LABEL[range], "No model usage recorded in this period.");
   }
 
-  // If the collector pre-solved the optimal Voronoi layout matching current models,
-  // directly build polygons from the saved sites & weights (< 0.5ms CPU on Workers Free!).
   let orderedCells: { model: string; color: string; tokens: number }[];
   let polys: Polygon[];
 
-  if (stats.layout && layoutMatches(stats.layout, rawCells)) {
+  if (layout && layoutMatches(layout, rawCells)) {
     const byModel = new Map(rawCells.map((c) => [c.model, c.tokens]));
-    const sites = stats.layout.cells.map((c) => c.site);
-    const weights = stats.layout.cells.map((c) => c.weight);
-    const aligned: ShareCell[] = stats.layout.cells.map((c) => ({ model: c.model, tokens: byModel.get(c.model) ?? 0 }));
-    orderedCells = stats.layout.cells.map((c) => ({
+    const sites = layout.cells.map((c) => c.site);
+    const weights = layout.cells.map((c) => c.weight);
+    const aligned: ShareCell[] = layout.cells.map((c) => ({ model: c.model, tokens: byModel.get(c.model) ?? 0 }));
+    orderedCells = layout.cells.map((c) => ({
       model: c.model,
       color: c.color,
       tokens: byModel.get(c.model) ?? 0,
@@ -131,7 +160,7 @@ export function renderVoronoiCard(stats: UsageStatsPayload | null): string {
     polys = maxErr > 0.01 ? refit(sites, weights, aligned, 400).polys : solved.polys;
   } else {
     const used = new Set<string>();
-    const remembered = stats.layout?.colors ?? {};
+    const remembered = layout?.colors ?? stats.layout?.colors ?? {};
     orderedCells = rawCells.map((c) => {
       if (c.model === OTHER_MODEL) return { model: c.model, color: OTHER_COLOR, tokens: c.tokens };
       const pref = remembered[c.model];
@@ -169,7 +198,7 @@ export function renderVoronoiCard(stats: UsageStatsPayload | null): string {
   const pitch = legendOrder.length > 1 ? (MH - SWATCH) / (legendOrder.length - 1) : 0;
   const legendSvg = legendOrder
     .map((cell, i) => {
-      const ty = MY + i * pitch;
+      const ty = legendOrder.length === 1 ? MY + (MH - SWATCH) / 2 : MY + i * pitch;
       const ly = ty + SWATCH - 2;
       return (
         `<rect x="${LEGEND_X}" y="${ty.toFixed(1)}" width="${SWATCH}" height="${SWATCH}" rx="3" fill="${cell.color}" fill-opacity=".9"/>` +
@@ -182,13 +211,13 @@ export function renderVoronoiCard(stats: UsageStatsPayload | null): string {
   const width = LEGEND_RIGHT - MX;
   const height = MY + MH + 28;
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MX} 0 ${width} ${height}" width="${width}" height="${height}" font-family="${CARD_FONT}" role="img" aria-label="Token usage ${formatTokens(totals.totalTokens)}, cost ${usd(totals.apiEquivalentCostUSD)}; area of each cell equals the model's share of tokens">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MX} 0 ${width} ${height}" width="${width}" height="${height}" font-family="${CARD_FONT}" role="img" aria-label="Token usage (${range}): ${formatTokens(totals.totalTokens)}, cost ${usd(totals.apiEquivalentCostUSD)}">` +
     cardStyle() +
     cardStat(0, "TOKEN", formatTokens(totals.totalTokens)) +
     cardStat(1, "COST", usd(totals.apiEquivalentCostUSD)) +
     cardStat(2, "MODELS", totals.modelCount.toLocaleString("en-US")) +
     cardStat(3, "ACTIVE DAYS", totals.activeDays.toLocaleString("en-US")) +
-    `<text x="${MX}" y="108" font-family="${CARD_MONO}" font-size="10" letter-spacing="3" fill="var(--mute)">AREA = SHARE OF TOKENS</text>` +
+    `<text x="${MX}" y="108" font-family="${CARD_MONO}" font-size="10" letter-spacing="3" fill="var(--mute)">${RANGE_SUBTITLE[range]}</text>` +
     `<clipPath id="map"><rect x="${MX}" y="${MY}" width="${MW}" height="${MH}"/></clipPath>` +
     `<g clip-path="url(#map)">${cellSvg}</g>` +
     legendSvg +
