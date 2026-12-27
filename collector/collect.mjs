@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { optimizeVoronoiLayout } from "./voronoi-optimizer.mjs";
 import { renderCardPng } from "./render-png.mjs";
@@ -386,11 +387,64 @@ function scanCodex() {
     }
   }
   const sessions = [];
+  const coveredBases = new Set();
   for (const [base, info] of byBase) {
+    coveredBases.add(base);
     const events = parseCodexFile(info.path);
     if (events.length) {
       sessions.push({ agent: "codex", key: `codex:${base}`, path: info.path, events });
     }
+  }
+  return { sessions, coveredBases };
+}
+
+// --- 2b. Codex SQLite fallback (~/.codex/state_5.sqlite for pruned old rollouts) ---
+function scanCodexSqlite(coveredBases, codexRatio) {
+  const dbPath = path.join(HOME, ".codex", "state_5.sqlite");
+  if (!fs.existsSync(dbPath)) return [];
+  const sessions = [];
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare(
+        `SELECT id, model, tokens_used, created_at, updated_at, created_at_ms, updated_at_ms, rollout_path
+         FROM threads
+         WHERE tokens_used > 0`,
+      )
+      .all();
+    const coveredList = [...coveredBases];
+    for (const r of rows) {
+      const id = String(r.id || "").trim();
+      const total = Math.max(0, Number(r.tokens_used) || 0);
+      if (!id || total <= 0) continue;
+      const base = r.rollout_path ? path.basename(String(r.rollout_path)) : "";
+      // Skip threads whose live rollout JSONL is already scanned (avoid double counting).
+      if ((base && coveredBases.has(base)) || coveredList.some((b) => b.includes(id))) continue;
+      const rawTs = Number(r.updated_at_ms) || Number(r.created_at_ms) || (Number(r.updated_at) || Number(r.created_at)) * 1000;
+      if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+      const model = normalizeDisplayModel(r.model || "", false) || "other";
+      sessions.push({
+        agent: "codex",
+        key: `codex-db:${id}`,
+        path: dbPath,
+        events: [
+          {
+            tsMs: rawTs,
+            model,
+            input: Math.round(total * codexRatio.input),
+            output: Math.round(total * codexRatio.output),
+            cacheRead: Math.round(total * codexRatio.cacheRead),
+            cacheWrite: Math.round(total * codexRatio.cacheWrite),
+            total,
+          },
+        ],
+      });
+    }
+  } catch (err) {
+    console.warn("[codex-sqlite] failed to read state_5.sqlite:", err.message);
+  } finally {
+    try { db?.close(); } catch {}
   }
   return sessions;
 }
@@ -399,7 +453,8 @@ function scanCodex() {
 function parseAntigravityFile(filePath) {
   let text;
   try { text = fs.readFileSync(filePath, "utf8"); } catch { return []; }
-  const events = [];
+  const rawEvents = [];
+  let firstKnownModel = "";
   for (const line of text.split(/\r?\n/)) {
     if (!line || line[0] !== "{") continue;
     let obj;
@@ -410,12 +465,18 @@ function parseAntigravityFile(filePath) {
     const total = input + cacheRead + output;
     if (total <= 0) continue;
     const model = normalizeDisplayModel(obj.model, true);
-    if (!model) continue;
+    if (model && !firstKnownModel) firstKnownModel = model;
     const tsMs = parseTsMs(obj.created_at || obj.timestamp);
     if (!tsMs) continue;
-    events.push({ tsMs, model, input, output, cacheRead, cacheWrite: 0, total });
+    rawEvents.push({ tsMs, model, input, output, cacheRead, cacheWrite: 0, total });
   }
-  return events;
+  // Inherit nearest known model inside the same conversation; fall back to "other"
+  // so older Antigravity transcripts without a `model` field are still counted.
+  let lastModel = firstKnownModel;
+  return rawEvents.map((e) => {
+    if (e.model) lastModel = e.model;
+    return { ...e, model: e.model || lastModel || "other" };
+  });
 }
 
 function scanAntigravity() {
@@ -523,9 +584,20 @@ async function main() {
   const ledger = loadLedger();
 
   const claude = scanClaude();
-  const codex = scanCodex();
+  const { sessions: codexJsonl, coveredBases } = scanCodex();
+  // Estimate token breakdown ratio for pruned Codex threads stored only in state_5.sqlite
+  let rIn = 0, rOut = 0, rCr = 0, rCw = 0, rTot = 0;
+  for (const s of codexJsonl) {
+    for (const ev of s.events) {
+      rIn += ev.input; rOut += ev.output; rCr += ev.cacheRead; rCw += ev.cacheWrite; rTot += ev.total;
+    }
+  }
+  const codexRatio = rTot > 0
+    ? { input: rIn / rTot, output: rOut / rTot, cacheRead: rCr / rTot, cacheWrite: rCw / rTot }
+    : { input: 0.08, output: 0.02, cacheRead: 0.9, cacheWrite: 0 };
+  const codexDb = scanCodexSqlite(coveredBases, codexRatio);
   const antigravity = scanAntigravity();
-  const allSessions = [...claude, ...codex, ...antigravity];
+  const allSessions = [...claude, ...codexJsonl, ...codexDb, ...antigravity];
 
   for (const s of allSessions) {
     const days = summarizeSession(s.events, prices, nowMs);
@@ -559,6 +631,7 @@ async function main() {
   const topModels = [...modelTotals.entries()]
     .map(([model, tokens]) => ({ model, tokens }))
     .sort((a, b) => b.tokens - a.tokens || a.model.localeCompare(b.model));
+  const namedModelCount = topModels.filter((m) => m.model !== "other").length;
 
   const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
   const weekDates = Array.from({ length: 8 }, (_, i) => new Date(todayMs + (i - 7) * DAY_MS).toISOString().slice(0, 10));
@@ -578,7 +651,7 @@ async function main() {
       totalTokens,
       apiEquivalentCostUSD: Number(totalCostUSD.toFixed(2)),
       activeDays,
-      modelCount: topModels.length,
+      modelCount: namedModelCount,
     },
     topModels: topModels.slice(0, 64),
     week: {
