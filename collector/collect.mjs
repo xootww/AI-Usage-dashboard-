@@ -1,0 +1,667 @@
+// Local AI coding token + GitHub commit collector for xootww-usage-cards.
+// Scans Claude Code, Codex, and Antigravity logs locally, summarizes ONLY numeric stats
+// (never conversation content), optimizes Voronoi layout on CPU, and POSTs to the Worker.
+//
+// Usage:
+//   node collector/collect.mjs --dry-run          # print summary & save preview SVGs locally
+//   node collector/collect.mjs                    # collect & POST to INGEST_URL
+
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { optimizeVoronoiLayout } from "./voronoi-optimizer.mjs";
+import { renderCardPng } from "./render-png.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const HOME = os.homedir();
+const STATE_DIR = path.join(process.env.LOCALAPPDATA || path.join(HOME, ".local", "state"), "xootww-cards");
+const LEDGER_PATH = path.join(STATE_DIR, "ledger.json");
+const PRICES_CACHE_PATH = path.join(STATE_DIR, "litellm-prices.json");
+const LITELLM_PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+const PRICES_TTL_MS = 24 * 3600 * 1000;
+const TZ_OFFSET_MS = 8 * 3600 * 1000; // Asia/Taipei (UTC+8)
+const DAY_MS = 86_400_000;
+
+const DRY_RUN = process.argv.includes("--dry-run");
+const NO_POST = process.argv.includes("--no-post") || DRY_RUN;
+const NO_CACHE_PRICES = process.argv.includes("--no-online-prices");
+
+// Load collector/.env if present (never requires dotenv dependency)
+function loadEnvFile() {
+  const envPath = path.join(__dirname, ".env");
+  if (!fs.existsSync(envPath)) return;
+  for (const rawLine of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!process.env[key]) process.env[key] = val;
+  }
+}
+
+loadEnvFile();
+
+// --- Date helpers (Asia/Taipei UTC+8) ---
+function toLocalDate(ms) {
+  return new Date(ms + TZ_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function parseTsMs(ts) {
+  if (typeof ts === "number" && Number.isFinite(ts)) {
+    return ts > 1e12 ? Math.round(ts) : Math.round(ts * 1000);
+  }
+  if (typeof ts === "string") {
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+// --- Model name normalization & pricing (aligned with LYJW131/lyjwpage) ---
+const SYNTHETIC_MODELS = new Set(["<synthetic>", "synthetic", "unknown", "opus", "sonnet", "haiku", "fable"]);
+const AG_SUFFIX_RE = /(?:-(?:xhigh|extra-high|extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator|trial|n|r))+$/;
+const AG_FLASH_VARIANT_RE = /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/;
+const ANTIGRAVITY_ALIASES = {
+  "gemini-3.7-flash-safety-le": "gemini-3.7-flash",
+  "gemini-pro-orchestrator-neon": "gemini-4-neon",
+  "gemini-pro-orchestrator-argon": "gemini-4-argon",
+  "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
+  "gemini-pro-orchestrator": "gemini-4-carbon",
+  "gemini-4-hydrogen-orchestrator": "gemini-4-hydrogen",
+};
+
+const FALLBACK_PRICES = {
+  "gemini-4-neon": { base: { input: 3e-6, output: 1.5e-5, cacheRead: 1.5e-7, cacheWrite: 3e-6 }, tiers: [] },
+  "gemini-4-hydrogen": { base: { input: 1.5e-6, output: 7.5e-6, cacheRead: 7.5e-8, cacheWrite: 1.5e-6 }, tiers: [] },
+  "gemini-4-carbon": { base: { input: 4e-6, output: 2e-5, cacheRead: 2e-7, cacheWrite: 4e-6 }, tiers: [] },
+  "gemini-4-argon": { base: { input: 4e-6, output: 2e-5, cacheRead: 2e-7, cacheWrite: 4e-6 }, tiers: [] },
+  "gemini-3.5-flash-lite": { base: { input: 3e-7, output: 2.5e-6, cacheRead: 3e-8, cacheWrite: 3e-7 }, tiers: [] },
+  "gemini-3.5-flash": { base: { input: 5e-7, output: 3e-6, cacheRead: 5e-8, cacheWrite: 5e-7 }, tiers: [] },
+  "claude-opus-5-5": { base: { input: 4e-6, output: 2e-5, cacheRead: 2e-7, cacheWrite: 5e-6 }, tiers: [] },
+  "claude-opus-5": { base: { input: 4e-6, output: 2e-5, cacheRead: 2e-7, cacheWrite: 5e-6 }, tiers: [] },
+  "claude-sonnet-5-5": { base: { input: 2e-6, output: 1e-5, cacheRead: 1e-7, cacheWrite: 2.5e-6 }, tiers: [] },
+  "claude-haiku-5-5": { base: { input: 5e-7, output: 2.5e-6, cacheRead: 5e-8, cacheWrite: 6.25e-7 }, tiers: [] },
+  "deepseek-flash": { base: { input: 3e-7, output: 1.2e-6, cacheRead: 6e-9, cacheWrite: 0 }, tiers: [] },
+  "gpt-6.2-astra": {
+    base: { input: 8e-6, output: 4e-5, cacheRead: 4e-7, cacheWrite: 1e-5 },
+    tiers: [{ threshold: 272_000, rates: { input: 1.6e-5, output: 6e-5, cacheRead: 8e-7, cacheWrite: 2e-5 } }],
+  },
+  "gpt-6.3-astra": {
+    base: { input: 8e-6, output: 4e-5, cacheRead: 4e-7, cacheWrite: 1e-5 },
+    tiers: [{ threshold: 272_000, rates: { input: 1.6e-5, output: 6e-5, cacheRead: 8e-7, cacheWrite: 2e-5 } }],
+  },
+  "gpt-6.2-sol": {
+    base: { input: 2e-6, output: 1e-5, cacheRead: 1e-7, cacheWrite: 2.5e-6 },
+    tiers: [{ threshold: 272_000, rates: { input: 4e-6, output: 1.5e-5, cacheRead: 2e-7, cacheWrite: 5e-6 } }],
+  },
+};
+
+function stripProviderPrefix(raw) {
+  let m = (raw || "").trim();
+  if (!m) return "";
+  const bracket = m.indexOf("[");
+  if (bracket >= 0) m = m.slice(0, bracket).trim();
+  const slash = m.lastIndexOf("/");
+  if (slash >= 0 && slash + 1 < m.length) m = m.slice(slash + 1).trim();
+  return m;
+}
+
+function normalizeDisplayModel(raw, isAntigravity = false) {
+  let m = stripProviderPrefix(raw).toLowerCase();
+  if (!m || SYNTHETIC_MODELS.has(m)) return "";
+  if (isAntigravity) {
+    if (ANTIGRAVITY_ALIASES[m]) return ANTIGRAVITY_ALIASES[m];
+    const stripped = m.replace(AG_SUFFIX_RE, "");
+    if (ANTIGRAVITY_ALIASES[stripped]) return ANTIGRAVITY_ALIASES[stripped];
+    if (AG_FLASH_VARIANT_RE.test(stripped)) return "gemini-3.5-flash";
+    if (stripped) m = stripped;
+  }
+  return m;
+}
+
+function parseLiteLLM(rawObj) {
+  const table = {};
+  const FIRST_PARTY = new Set(["anthropic", "deepseek", "gemini", "meta", "mistral", "openai", "xai"]);
+  const aliases = {};
+  for (const [key, val] of Object.entries(rawObj || {})) {
+    if (!val || typeof val !== "object") continue;
+    const input = Number(val.input_cost_per_token);
+    const output = Number(val.output_cost_per_token);
+    if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) continue;
+    const cacheRead = Number.isFinite(Number(val.cache_read_input_token_cost))
+      ? Number(val.cache_read_input_token_cost)
+      : input * 0.1;
+    const cacheWrite = Number.isFinite(Number(val.cache_creation_input_token_cost))
+      ? Number(val.cache_creation_input_token_cost)
+      : input * 1.25;
+    const tiers = [];
+    for (const [tk, tv] of Object.entries(val)) {
+      const m = tk.match(/^input_cost_per_token_above_(\d{1,7})k_tokens$/);
+      if (!m) continue;
+      const k = m[1];
+      const ti = Number(tv);
+      const to = Number(val[`output_cost_per_token_above_${k}k_tokens`] ?? output);
+      const tcr = Number(val[`cache_read_input_token_cost_above_${k}k_tokens`] ?? cacheRead);
+      const tcw = Number(val[`cache_creation_input_token_cost_above_${k}k_tokens`] ?? cacheWrite);
+      if (Number.isFinite(ti) && Number.isFinite(to)) {
+        tiers.push({ threshold: Number(k) * 1000, rates: { input: ti, output: to, cacheRead: tcr, cacheWrite: tcw } });
+      }
+    }
+    tiers.sort((a, b) => b.threshold - a.threshold);
+    const price = { base: { input, output, cacheRead, cacheWrite }, tiers };
+    const lower = key.toLowerCase();
+    table[lower] = price;
+    const slash = lower.indexOf("/");
+    const bare = slash >= 0 ? lower.slice(slash + 1) : lower;
+    const firstParty = slash < 0 || FIRST_PARTY.has(lower.slice(0, slash));
+    if (!aliases[bare] || (firstParty && !aliases[bare].firstParty)) {
+      aliases[bare] = { price, firstParty };
+    }
+  }
+  for (const [bare, item] of Object.entries(aliases)) {
+    if (!table[bare]) table[bare] = item.price;
+  }
+  return table;
+}
+
+async function loadPrices() {
+  if (NO_CACHE_PRICES) return FALLBACK_PRICES;
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    let rawJson = null;
+    if (fs.existsSync(PRICES_CACHE_PATH)) {
+      const st = fs.statSync(PRICES_CACHE_PATH);
+      if (Date.now() - st.mtimeMs < PRICES_TTL_MS) {
+        rawJson = JSON.parse(fs.readFileSync(PRICES_CACHE_PATH, "utf8"));
+      }
+    }
+    if (!rawJson) {
+      const res = await fetch(LITELLM_PRICES_URL, { signal: AbortSignal.timeout(15000) });
+      if (res.ok) {
+        const text = await res.text();
+        rawJson = JSON.parse(text);
+        fs.writeFileSync(PRICES_CACHE_PATH, text);
+      } else if (fs.existsSync(PRICES_CACHE_PATH)) {
+        rawJson = JSON.parse(fs.readFileSync(PRICES_CACHE_PATH, "utf8"));
+      }
+    }
+    if (rawJson) {
+      return { ...FALLBACK_PRICES, ...parseLiteLLM(rawJson) };
+    }
+  } catch (err) {
+    console.warn("[prices] using fallback table:", err.message);
+  }
+  return FALLBACK_PRICES;
+}
+
+function lookupPrice(prices, rawModel) {
+  const m = normalizeDisplayModel(rawModel, true);
+  if (!m) return null;
+  const cands = [m];
+  const stripped = m.replace(AG_SUFFIX_RE, "");
+  if (stripped && stripped !== m) cands.push(stripped);
+  for (const base of [...cands]) {
+    const dotted = base.replace(/(\d)-(\d)/g, "$1.$2");
+    if (dotted !== base) cands.push(dotted);
+    const dashed = base.replace(/(\d)\.(\d)/g, "$1-$2");
+    if (dashed !== base) cands.push(dashed);
+  }
+  for (const c of cands) {
+    if (prices[c]) return prices[c];
+  }
+  return null;
+}
+
+function estimateCost(prices, model, input, output, cacheRead, cacheWrite) {
+  const p = lookupPrice(prices, model);
+  if (!p) return 0;
+  const prompt = input + cacheRead + cacheWrite;
+  let r = p.base;
+  for (const tier of p.tiers || []) {
+    if (prompt > tier.threshold) {
+      r = tier.rates;
+      break;
+    }
+  }
+  const cost = input * r.input + output * r.output + cacheRead * r.cacheRead + cacheWrite * r.cacheWrite;
+  return Number.isFinite(cost) && cost >= 0 ? cost : 0;
+}
+
+// --- Recursive file finder ---
+function walkJsonl(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) walkJsonl(full, out);
+    else if (e.name.endsWith(".jsonl")) out.push(full);
+  }
+  return out;
+}
+
+// --- 1. Claude Code parser (~/.claude/projects/**/*.jsonl) ---
+function parseClaudeFile(filePath) {
+  const byMsg = new Map();
+  let text;
+  try { text = fs.readFileSync(filePath, "utf8"); } catch { return []; }
+  const lines = text.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    if (!line || line[0] !== "{") continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    const u = obj.message?.usage || obj.usage;
+    if (!u || typeof u !== "object") continue;
+    const model = normalizeDisplayModel(obj.message?.model || obj.requestedModel || obj.model, false);
+    if (!model) continue;
+    const tsMs = parseTsMs(obj.timestamp);
+    if (!tsMs) continue;
+    const input = Math.max(0, Number(u.input_tokens) || 0);
+    const output = Math.max(0, Number(u.output_tokens) || 0);
+    const cacheRead = Math.max(0, Number(u.cache_read_input_tokens) || 0);
+    const cacheWrite = Math.max(0, Number(u.cache_creation_input_tokens) || 0);
+    const total = input + output + cacheRead + cacheWrite;
+    if (total <= 0) continue;
+    const key = obj.message?.id || obj.requestId || obj.uuid || `${idx}`;
+    const prev = byMsg.get(key);
+    if (!prev || output >= prev.output || total > prev.total) {
+      byMsg.set(key, { tsMs, model, input, output, cacheRead, cacheWrite, total });
+    }
+  }
+  return [...byMsg.values()];
+}
+
+function scanClaude() {
+  const root = path.join(HOME, ".claude", "projects");
+  const files = walkJsonl(root);
+  const sessions = [];
+  for (const f of files) {
+    const events = parseClaudeFile(f);
+    if (events.length) {
+      sessions.push({ agent: "claude", key: `claude:${path.relative(root, f).replace(/\\/g, "/")}`, path: f, events });
+    }
+  }
+  return sessions;
+}
+
+// --- 2. Codex parser (~/.codex/{sessions,archived_sessions}/**/*.jsonl) ---
+function parseCodexFile(filePath) {
+  let text;
+  try { text = fs.readFileSync(filePath, "utf8"); } catch { return []; }
+  let currentModel = "";
+  let hasParent = false;
+  let seenTaskStarted = false;
+  let hasLastTotal = false;
+  let lastTotal = 0;
+  const seenRespIds = new Set();
+  const turEvents = [];
+  const tcEvents = [];
+
+  const buildEvent = (tsMs, model, u) => {
+    if (!u || typeof u !== "object") return null;
+    const rawIn = Number(u.input_tokens) || 0;
+    const cachedIn = Number(u.cached_input_tokens) || 0;
+    const cacheWrite = Number(u.cache_write_input_tokens) || 0;
+    const output = Number(u.output_tokens) || 0;
+    const totalRaw = Number(u.total_tokens) || 0;
+    if (rawIn < 0 || cachedIn < 0 || cacheWrite < 0 || output < 0) return null;
+    if (rawIn + output === 0 || rawIn < cachedIn) return null;
+    let inp = rawIn - cachedIn;
+    if (cacheWrite > 0 && inp >= cacheWrite && rawIn + output === totalRaw) inp -= cacheWrite;
+    const classified = inp + output + cachedIn + cacheWrite;
+    const total = Math.max(totalRaw, classified);
+    if (total <= 0) return null;
+    return { tsMs, model: model || "", input: inp, output, cacheRead: cachedIn, cacheWrite, total };
+  };
+
+  for (const line of text.split(/\r?\n/)) {
+    if (!line || line[0] !== "{") continue;
+    let env;
+    try { env = JSON.parse(line); } catch { continue; }
+    const p = env.payload;
+    if (!p || typeof p !== "object") continue;
+    if (env.type === "session_meta") {
+      if (p.parent_thread_id || p.forked_from_id) hasParent = true;
+    } else if (env.type === "turn_context") {
+      const m = normalizeDisplayModel(p.model, false);
+      if (m) currentModel = m;
+    } else if (env.type === "token_usage_record" && p.usage) {
+      if (p.response_id && seenRespIds.has(p.response_id)) continue;
+      const tsMs = parseTsMs(env.timestamp);
+      if (!tsMs) continue;
+      const ev = buildEvent(tsMs, currentModel, p.usage);
+      if (!ev) continue;
+      if (p.response_id) seenRespIds.add(p.response_id);
+      turEvents.push(ev);
+    } else if (env.type === "event_msg") {
+      if (p.type === "task_started") {
+        seenTaskStarted = true;
+      } else if (p.type === "thread_settings_applied" && !currentModel && p.thread_settings?.model) {
+        currentModel = normalizeDisplayModel(p.thread_settings.model, false);
+      } else if (p.type === "token_count" && p.info?.total_token_usage && p.info?.last_token_usage) {
+        const ttot = Number(p.info.total_token_usage.total_tokens) || 0;
+        if (hasLastTotal && ttot === lastTotal) continue;
+        const lastTot = Number(p.info.last_token_usage.total_tokens) || 0;
+        const isParentReplay = !hasLastTotal && !seenTaskStarted && (hasParent || ttot > lastTot);
+        hasLastTotal = true;
+        lastTotal = ttot;
+        if (isParentReplay) continue;
+        const tsMs = parseTsMs(env.timestamp);
+        if (!tsMs) continue;
+        const ev = buildEvent(tsMs, currentModel, p.info.last_token_usage);
+        if (ev) tcEvents.push(ev);
+      }
+    }
+  }
+
+  const events = turEvents.length ? turEvents : tcEvents;
+  const fallbackModel = events.find((e) => e.model)?.model || "codex-unknown";
+  let lastModel = fallbackModel;
+  return events.map((e) => {
+    if (e.model) lastModel = e.model;
+    return { ...e, model: e.model || lastModel };
+  });
+}
+
+function scanCodex() {
+  const roots = [path.join(HOME, ".codex", "sessions"), path.join(HOME, ".codex", "archived_sessions")];
+  const byBase = new Map();
+  for (const r of roots) {
+    for (const f of walkJsonl(r)) {
+      let st;
+      try { st = fs.statSync(f); } catch { continue; }
+      const base = path.basename(f);
+      const prev = byBase.get(base);
+      if (!prev || st.size > prev.size || (st.size === prev.size && st.mtimeMs > prev.mtimeMs)) {
+        byBase.set(base, { path: f, size: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+  }
+  const sessions = [];
+  for (const [base, info] of byBase) {
+    const events = parseCodexFile(info.path);
+    if (events.length) {
+      sessions.push({ agent: "codex", key: `codex:${base}`, path: info.path, events });
+    }
+  }
+  return sessions;
+}
+
+// --- 3. Antigravity parser (~/.gemini/antigravity*/brain/<conv>/.system_generated/logs/transcript.jsonl) ---
+function parseAntigravityFile(filePath) {
+  let text;
+  try { text = fs.readFileSync(filePath, "utf8"); } catch { return []; }
+  const events = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line || line[0] !== "{") continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    const input = Math.max(0, Number(obj.input_tokens) || 0);
+    const cacheRead = Math.max(0, Number(obj.cache_read_tokens) || 0);
+    const output = Math.max(0, Number(obj.output_tokens) || 0);
+    const total = input + cacheRead + output;
+    if (total <= 0) continue;
+    const model = normalizeDisplayModel(obj.model, true);
+    if (!model) continue;
+    const tsMs = parseTsMs(obj.created_at || obj.timestamp);
+    if (!tsMs) continue;
+    events.push({ tsMs, model, input, output, cacheRead, cacheWrite: 0, total });
+  }
+  return events;
+}
+
+function scanAntigravity() {
+  const gemRoot = path.join(HOME, ".gemini");
+  if (!fs.existsSync(gemRoot)) return [];
+  const byConv = new Map();
+  for (const dir of fs.readdirSync(gemRoot)) {
+    if (!dir.startsWith("antigravity") || dir.includes("backup") || dir.includes("browser")) continue;
+    const brain = path.join(gemRoot, dir, "brain");
+    if (!fs.existsSync(brain)) continue;
+    for (const conv of fs.readdirSync(brain)) {
+      const tPath = path.join(brain, conv, ".system_generated", "logs", "transcript.jsonl");
+      if (!fs.existsSync(tPath)) continue;
+      let st;
+      try { st = fs.statSync(tPath); } catch { continue; }
+      const prev = byConv.get(conv);
+      if (!prev || st.size > prev.size || (st.size === prev.size && st.mtimeMs > prev.mtimeMs)) {
+        byConv.set(conv, { path: tPath, size: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+  }
+  const sessions = [];
+  for (const [conv, info] of byConv) {
+    const events = parseAntigravityFile(info.path);
+    if (events.length) {
+      sessions.push({ agent: "antigravity", key: `antigravity:${conv}`, path: info.path, events });
+    }
+  }
+  return sessions;
+}
+
+// --- Summarize sessions & persist ledger ---
+function summarizeSession(events, prices, nowMs) {
+  const days = {};
+  for (const ev of events) {
+    if (ev.tsMs > nowMs + 60_000) continue;
+    const date = toLocalDate(ev.tsMs);
+    const d = (days[date] ||= { totalTokens: 0, costUSD: 0, models: {} });
+    d.totalTokens += ev.total;
+    d.costUSD += estimateCost(prices, ev.model, ev.input, ev.output, ev.cacheRead, ev.cacheWrite);
+    d.models[ev.model] = (d.models[ev.model] || 0) + ev.total;
+  }
+  return days;
+}
+
+function loadLedger() {
+  if (!fs.existsSync(LEDGER_PATH)) return { version: 1, sessions: {}, voronoiLayout: null };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"));
+    return {
+      version: 1,
+      sessions: parsed.sessions && typeof parsed.sessions === "object" ? parsed.sessions : {},
+      voronoiLayout: parsed.voronoiLayout || null,
+    };
+  } catch {
+    return { version: 1, sessions: {}, voronoiLayout: null };
+  }
+}
+
+function saveLedger(ledger) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = `${LEDGER_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(ledger));
+  fs.renameSync(tmp, LEDGER_PATH);
+}
+
+// --- GitHub commits via gh CLI (includes private repos) ---
+function fetchGithubCommits(todayStr) {
+  const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
+  const fromIso = new Date(todayMs - 364 * DAY_MS).toISOString();
+  const toIso = new Date(todayMs + DAY_MS - 1).toISOString();
+  const query = `query { viewer { contributionsCollection(from: "${fromIso}", to: "${toIso}") { contributionCalendar { weeks { contributionDays { date contributionCount } } } } } }`;
+  try {
+    const raw = execFileSync("gh", ["api", "graphql", "-f", `query=${query}`], {
+      encoding: "utf8",
+      timeout: 20000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const data = JSON.parse(raw);
+    const weeks = data?.data?.viewer?.contributionsCollection?.contributionCalendar?.weeks || [];
+    const byDate = new Map();
+    let total = 0;
+    let activeDays = 0;
+    for (const w of weeks) {
+      for (const d of w.contributionDays || []) {
+        const c = Number(d.contributionCount) || 0;
+        byDate.set(d.date, c);
+        if (c > 0) {
+          total += c;
+          activeDays++;
+        }
+      }
+    }
+    return { byDate, commitAvgAllTime: activeDays > 0 ? total / activeDays : 0 };
+  } catch (err) {
+    console.warn("[gh] failed to fetch contributions:", err.message);
+    return { byDate: new Map(), commitAvgAllTime: 0 };
+  }
+}
+
+async function main() {
+  const nowMs = Date.now();
+  const todayStr = toLocalDate(nowMs);
+  const prices = await loadPrices();
+  const ledger = loadLedger();
+
+  const claude = scanClaude();
+  const codex = scanCodex();
+  const antigravity = scanAntigravity();
+  const allSessions = [...claude, ...codex, ...antigravity];
+
+  for (const s of allSessions) {
+    const days = summarizeSession(s.events, prices, nowMs);
+    if (Object.keys(days).length) {
+      ledger.sessions[s.key] = { agent: s.agent, days };
+    }
+  }
+
+  // Aggregate across all persisted sessions (deleted logs stay counted!)
+  const modelTotals = new Map();
+  const dayTotals = new Map();
+  const sourceStats = {};
+  let totalTokens = 0;
+  let totalCostUSD = 0;
+
+  for (const sess of Object.values(ledger.sessions)) {
+    const st = (sourceStats[sess.agent] ||= { sessions: 0, tokens: 0 });
+    st.sessions++;
+    for (const [date, d] of Object.entries(sess.days || {})) {
+      totalTokens += d.totalTokens || 0;
+      totalCostUSD += d.costUSD || 0;
+      st.tokens += d.totalTokens || 0;
+      dayTotals.set(date, (dayTotals.get(date) || 0) + (d.totalTokens || 0));
+      for (const [m, tok] of Object.entries(d.models || {})) {
+        if (tok > 0) modelTotals.set(m, (modelTotals.get(m) || 0) + tok);
+      }
+    }
+  }
+
+  const activeDays = [...dayTotals.values()].filter((v) => v > 0).length;
+  const topModels = [...modelTotals.entries()]
+    .map(([model, tokens]) => ({ model, tokens }))
+    .sort((a, b) => b.tokens - a.tokens || a.model.localeCompare(b.model));
+
+  const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
+  const weekDates = Array.from({ length: 8 }, (_, i) => new Date(todayMs + (i - 7) * DAY_MS).toISOString().slice(0, 10));
+  const weekTokens = weekDates.map((d) => dayTotals.get(d) || 0);
+  const gh = fetchGithubCommits(todayStr);
+  const weekCommits = weekDates.map((d) => gh.byDate.get(d) || 0);
+
+  const layout = optimizeVoronoiLayout(totalTokens, topModels, ledger.voronoiLayout, 400);
+  ledger.voronoiLayout = layout;
+  saveLedger(ledger);
+
+  const payload = {
+    version: 1,
+    updatedAt: nowMs,
+    todayAtSource: todayStr,
+    totals: {
+      totalTokens,
+      apiEquivalentCostUSD: Number(totalCostUSD.toFixed(2)),
+      activeDays,
+      modelCount: topModels.length,
+    },
+    topModels: topModels.slice(0, 64),
+    week: {
+      dates: weekDates,
+      tokens: weekTokens,
+      commits: weekCommits,
+      commitAvgAllTime: Number(gh.commitAvgAllTime.toFixed(3)),
+    },
+    layout,
+    sources: sourceStats,
+  };
+
+  console.log("=== Summary ===");
+  console.log("Today:", todayStr);
+  console.log("Sources:", JSON.stringify(sourceStats));
+  console.log("Totals:", JSON.stringify(payload.totals));
+  console.log("Top 10 models:", topModels.slice(0, 10).map((m) => `${m.model}: ${(m.tokens / 1e6).toFixed(1)}M`).join(", "));
+  console.log("Week dates:", weekDates.join(", "));
+  console.log("Week tokens (M):", weekTokens.map((t) => (t / 1e6).toFixed(1)).join(", "));
+  console.log("Week commits:", weekCommits.join(", "), "| all-time active avg:", payload.week.commitAvgAllTime);
+  console.log("Voronoi seed:", layout?.seed, "score:", layout?.chosenScore);
+
+  if (DRY_RUN) {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const outPath = path.join(STATE_DIR, "last-payload.json");
+    fs.writeFileSync(outPath, JSON.stringify(payload, null, 2));
+    console.log("Saved dry-run payload to:", outPath);
+    return;
+  }
+
+  if (NO_POST) return;
+
+  const ingestUrl = process.env.INGEST_URL;
+  const ingestToken = process.env.INGEST_TOKEN;
+  if (!ingestUrl || !ingestToken) {
+    console.error("Missing INGEST_URL or INGEST_TOKEN (set in collector/.env or environment).");
+    process.exit(1);
+  }
+
+  const ingestTarget = ingestUrl.includes("?") ? `${ingestUrl}&includeSvg=1` : `${ingestUrl}?includeSvg=1`;
+  const res = await fetch(ingestTarget, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ingestToken}`,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20000),
+  });
+  const bodyText = await res.text();
+  if (!res.ok) {
+    console.error(`Ingest failed (${res.status}):`, bodyText);
+    process.exit(1);
+  }
+  const result = JSON.parse(bodyText);
+  console.log("Ingest OK:", JSON.stringify({ ok: result.ok, updatedAt: result.updatedAt, totals: result.totals, hasLayout: result.hasLayout }));
+
+  // Render crisp 2x Retina PNGs locally and upload to Worker so Discord embeds work seamlessly.
+  if (result.svgs) {
+    const baseUrl = ingestUrl.replace(/\/api\/ingest.*$/, "");
+    for (const name of ["voronoi", "week"]) {
+      const svg = result.svgs[name];
+      if (!svg) continue;
+      const pngBytes = renderCardPng(svg, "dark");
+      const putRes = await fetch(`${baseUrl}/api/ingest/png/${name}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "image/png",
+          Authorization: `Bearer ${ingestToken}`,
+        },
+        body: pngBytes,
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!putRes.ok) {
+        console.error(`PNG upload failed for ${name} (${putRes.status}):`, await putRes.text());
+        process.exit(1);
+      }
+      console.log(`PNG uploaded: ${name}.png (${pngBytes.byteLength} bytes)`);
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

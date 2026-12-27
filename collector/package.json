@@ -1,0 +1,13 @@
+{
+  "name": "xootww-cards-collector",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "collect": "node collect.mjs",
+    "dry-run": "node collect.mjs --dry-run"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2"
+  }
+}

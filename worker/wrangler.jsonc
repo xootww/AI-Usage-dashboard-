@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "xootww-usage-cards",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "routes": [
+    {
+      "pattern": "usage.xoooo.me",
+      "custom_domain": true
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CARDS_KV",
+      "id": "d02a8dfab70c4512b6517fd8c24f5350"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
