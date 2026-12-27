@@ -398,8 +398,101 @@ function scanCodex() {
   return { sessions, coveredBases };
 }
 
-// --- 2b. Codex SQLite fallback (~/.codex/state_5.sqlite for pruned old rollouts) ---
-function scanCodexSqlite(coveredBases, codexRatio) {
+// --- 2b. CC Switch DB historical source (~/.cc-switch/cc-switch.db) ---
+// Used with strict non-overlapping date cutoffs to avoid any double counting:
+//   - agy <= 2026-10-27: exact rollup (recovers gemini-3.8-flash-high & May–Jun logs)
+//   - codex <= 2026-11-03: exact rollup with real input/output/cache pricing ($2.19k)
+//   - codex 2026-11-04..2026-12-19: exact proxy request logs (real cost & tokens)
+const CCSWITCH_AGY_CUTOFF = "2026-10-27";
+const CCSWITCH_CODEX_ROLLUP_CUTOFF = "2026-11-03";
+const CCSWITCH_CODEX_PROXY_END = "2026-12-19";
+
+function scanCcSwitch() {
+  const dbPath = path.join(HOME, ".cc-switch", "cc-switch.db");
+  if (!fs.existsSync(dbPath)) return { sessions: [], hasAgyHistory: false, hasCodexHistory: false };
+  const sessions = [];
+  let hasAgyHistory = false;
+  let hasCodexHistory = false;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+
+    // 1) usage_daily_rollups (codex <= 2026-11-03, agy <= 2026-10-27)
+    const rollupRows = db
+      .prepare(
+        `SELECT date, app_type, model,
+                SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS total_tokens,
+                SUM(CAST(total_cost_usd AS REAL)) AS cost_usd
+         FROM usage_daily_rollups
+         WHERE (app_type = 'codex' AND date <= ?)
+            OR (app_type = 'agy' AND date <= ?)
+         GROUP BY date, app_type, model`,
+      )
+      .all(CCSWITCH_CODEX_ROLLUP_CUTOFF, CCSWITCH_AGY_CUTOFF);
+
+    const agyDays = {};
+    const codexDays = {};
+    for (const r of rollupRows) {
+      const total = Math.max(0, Number(r.total_tokens) || 0);
+      if (total <= 0) continue;
+      const cost = Math.max(0, Number(r.cost_usd) || 0);
+      const isAgy = r.app_type === "agy";
+      const model = normalizeDisplayModel(r.model || "", isAgy) || "other";
+      const target = isAgy ? agyDays : codexDays;
+      const d = (target[r.date] ||= { totalTokens: 0, costUSD: 0, models: {} });
+      d.totalTokens += total;
+      d.costUSD += cost;
+      d.models[model] = (d.models[model] || 0) + total;
+      if (isAgy) hasAgyHistory = true;
+      else hasCodexHistory = true;
+    }
+
+    if (Object.keys(agyDays).length) {
+      sessions.push({ agent: "antigravity", key: "ccswitch:agy-rollups", preSummarized: true, days: agyDays });
+    }
+    if (Object.keys(codexDays).length) {
+      sessions.push({ agent: "codex", key: "ccswitch:codex-rollups", preSummarized: true, days: codexDays });
+    }
+
+    // 2) proxy_request_logs for codex proxy between 2026-11-04 and 2026-12-19
+    const proxyRows = db
+      .prepare(
+        `SELECT date(created_at, 'unixepoch', '+8 hours') AS date, model,
+                SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS total_tokens,
+                SUM(CAST(total_cost_usd AS REAL)) AS cost_usd
+         FROM proxy_request_logs
+         WHERE app_type = 'codex' AND data_source = 'proxy'
+           AND date(created_at, 'unixepoch', '+8 hours') > ?
+           AND date(created_at, 'unixepoch', '+8 hours') <= ?
+         GROUP BY date, model`,
+      )
+      .all(CCSWITCH_CODEX_ROLLUP_CUTOFF, CCSWITCH_CODEX_PROXY_END);
+
+    const proxyDays = {};
+    for (const r of proxyRows) {
+      const total = Math.max(0, Number(r.total_tokens) || 0);
+      if (total <= 0) continue;
+      const cost = Math.max(0, Number(r.cost_usd) || 0);
+      const model = normalizeDisplayModel(r.model || "", false) || "other";
+      const d = (proxyDays[r.date] ||= { totalTokens: 0, costUSD: 0, models: {} });
+      d.totalTokens += total;
+      d.costUSD += cost;
+      d.models[model] = (d.models[model] || 0) + total;
+      hasCodexHistory = true;
+    }
+    if (Object.keys(proxyDays).length) {
+      sessions.push({ agent: "codex", key: "ccswitch:codex-proxy", preSummarized: true, days: proxyDays });
+    }
+  } catch (err) {
+    console.warn("[cc-switch] failed to read cc-switch.db:", err.message);
+  } finally {
+    try { db?.close(); } catch {}
+  }
+  return { sessions, hasAgyHistory, hasCodexHistory };
+}
+
+// --- 2c. Codex SQLite fallback (~/.codex/state_5.sqlite for pruned old rollouts) ---
+function scanCodexSqlite(coveredBases, codexRatio, skipUntilDate = null) {
   const dbPath = path.join(HOME, ".codex", "state_5.sqlite");
   if (!fs.existsSync(dbPath)) return [];
   const sessions = [];
@@ -423,6 +516,7 @@ function scanCodexSqlite(coveredBases, codexRatio) {
       if ((base && coveredBases.has(base)) || coveredList.some((b) => b.includes(id))) continue;
       const rawTs = Number(r.updated_at_ms) || Number(r.created_at_ms) || (Number(r.updated_at) || Number(r.created_at)) * 1000;
       if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+      if (skipUntilDate && toLocalDate(rawTs) <= skipUntilDate) continue;
       const model = normalizeDisplayModel(r.model || "", false) || "other";
       sessions.push({
         agent: "codex",
@@ -585,7 +679,8 @@ async function main() {
 
   const claude = scanClaude();
   const { sessions: codexJsonl, coveredBases } = scanCodex();
-  // Estimate token breakdown ratio for pruned Codex threads stored only in state_5.sqlite
+  const ccSwitch = scanCcSwitch();
+  // Estimate token breakdown ratio for any pruned Codex threads outside cc-switch coverage
   let rIn = 0, rOut = 0, rCr = 0, rCw = 0, rTot = 0;
   for (const s of codexJsonl) {
     for (const ev of s.events) {
@@ -595,12 +690,40 @@ async function main() {
   const codexRatio = rTot > 0
     ? { input: rIn / rTot, output: rOut / rTot, cacheRead: rCr / rTot, cacheWrite: rCw / rTot }
     : { input: 0.08, output: 0.02, cacheRead: 0.9, cacheWrite: 0 };
-  const codexDb = scanCodexSqlite(coveredBases, codexRatio);
-  const antigravity = scanAntigravity();
-  const allSessions = [...claude, ...codexJsonl, ...codexDb, ...antigravity];
+  // If cc-switch.db has Codex historical rollups + proxy logs, skip state_5.sqlite <= 2026-12-19 to prevent double counting.
+  const codexDb = scanCodexSqlite(
+    coveredBases,
+    codexRatio,
+    ccSwitch.hasCodexHistory ? CCSWITCH_CODEX_PROXY_END : null,
+  );
+  // Filter Antigravity live events <= 2026-10-27 when cc-switch.db already provides exact agy rollups.
+  const antigravity = scanAntigravity()
+    .map((s) =>
+      ccSwitch.hasAgyHistory
+        ? { ...s, events: s.events.filter((ev) => toLocalDate(ev.tsMs) > CCSWITCH_AGY_CUTOFF) }
+        : s,
+    )
+    .filter((s) => s.events.length > 0);
+  const allSessions = [...claude, ...codexJsonl, ...codexDb, ...ccSwitch.sessions, ...antigravity];
+
+  // Clean out superseded entries when switching historical sources so ledger never double-counts.
+  if (ccSwitch.hasCodexHistory) {
+    for (const k of Object.keys(ledger.sessions)) {
+      if (k.startsWith("codex-db:")) delete ledger.sessions[k];
+    }
+  }
+  if (ccSwitch.hasAgyHistory) {
+    for (const [k, v] of Object.entries(ledger.sessions)) {
+      if (!k.startsWith("antigravity:") || !v.days) continue;
+      for (const d of Object.keys(v.days)) {
+        if (d <= CCSWITCH_AGY_CUTOFF) delete v.days[d];
+      }
+      if (!Object.keys(v.days).length) delete ledger.sessions[k];
+    }
+  }
 
   for (const s of allSessions) {
-    const days = summarizeSession(s.events, prices, nowMs);
+    const days = s.preSummarized ? s.days : summarizeSession(s.events, prices, nowMs);
     if (Object.keys(days).length) {
       ledger.sessions[s.key] = { agent: s.agent, days };
     }
