@@ -1,43 +1,33 @@
-# xootww-cards
+# AI Usage Dashboard
 
-Zero-commit GitHub Profile README telemetry cards powered by Cloudflare Workers + KV + a local Windows collector.
+透過 Cloudflare Workers + 本機排程腳本，自動收集 AI coding token 用量與 GitHub commit 數，即時產生 GitHub Profile README 卡片（免 commit 更新）。
 
-## Architecture
+<img src="https://usage.xoooo.me/api/cards/voronoi.svg" alt="Token usage by model" width="724">
+<img src="https://usage.xoooo.me/api/cards/week.svg" alt="Last 7 days commits and tokens" width="724">
 
-- **Worker** (`worker/`): Deployed to `https://usage.xoooo.me`
-  - `POST /api/ingest` (Bearer token auth): stores numeric stats + pre-solved Voronoi layout in KV (supports `?includeSvg=1` to return freshly rendered SVGs).
-  - `PUT /api/ingest/png/{voronoi|week}` (Bearer token auth): stores 2× Retina dark-mode PNGs in KV.
-  - `GET`/`HEAD /api/cards/voronoi.svg`: weighted Voronoi model token share card (dark/light aware; automatically returns PNG for Discord/Slack/Telegram crawlers).
-  - `GET`/`HEAD /api/cards/week.svg`: 7D + today commits bar & monotone cubic token curve card (dark/light aware; automatically returns PNG for Discord/Slack/Telegram crawlers).
-  - `GET`/`HEAD /api/cards/voronoi.png` & `week.png`: direct 2× Retina PNG endpoints for Discord/chat embeds.
-  - `GET /api/stats`: public numeric stats JSON.
-  - `GET /health`: health & latest update timestamp.
-- **Collector** (`collector/collect.mjs`):
-  - Scans local Claude Code (`~/.claude/projects`), Codex (`~/.codex/{sessions,archived_sessions}`), and Antigravity (`~/.gemini/antigravity*/brain`) logs.
-  - Prices usage via cached LiteLLM pricing table + fallback rates.
-  - Queries GitHub contributions (public + private) via `gh api graphql`.
-  - Runs multi-seed Voronoi optimization locally so Worker requests stay < 1ms CPU.
-  - Renders crisp 2× dark-mode PNGs via `@resvg/resvg-js` (`render-png.mjs`) and uploads them to the Worker.
-  - Persists per-session daily aggregates in `%LOCALAPPDATA%\xootww-cards\ledger.json` (never uploads conversation content).
-- **Profile README** (`profile/`):
-  - `README.md` for `xootww/xootww`
-  - `scripts/gen-skills.mjs` generates brick-wall justified `assets/skills.svg` (`width="724"`).
+## 結構
 
-## Common Commands
+- `worker/`：Cloudflare Worker + KV（`https://usage.xoooo.me`）
+  - `/api/cards/voronoi.svg`、`/api/cards/week.svg`：動態 SVG（對 Discord / Slack / Telegram 爬蟲自動回傳 2× PNG）
+  - `/api/cards/voronoi.png`、`/api/cards/week.png`：直連 2× 暗色 PNG
+  - `/api/ingest`、`/api/ingest/png/{voronoi|week}`：Bearer Token 驗證寫入端點
+- `collector/`：本機收集與上報腳本（掃描 Claude Code、Codex、Antigravity 與 `gh` commit 數；不傳對話內容）
+- `profile/`：GitHub Profile README 與磚牆技能徽章腳本
+
+## 常用指令
 
 ```powershell
-# Dry-run collector locally (no POST)
+# 試跑（不上傳）
 node collector/collect.mjs --dry-run
 
-# Collect and POST live telemetry to usage.xoooo.me
+# 立即收集並更新卡片
 node collector/collect.mjs
 
-# Re-register Windows Task Scheduler (every 3 hours)
+# 註冊每 3 小時自動排程
 powershell -ExecutionPolicy Bypass -File collector/register-task.ps1 -IntervalHours 3
 
-# Regenerate skills badge wall after editing SKILLS
-cd profile; node scripts/gen-skills.mjs assets
-
-# Redeploy Worker
+# 重新部署 Worker
 cd worker; npm run deploy
 ```
+
+> 複製 `collector/.env.example` 為 `collector/.env` 並填入 `INGEST_URL` 與 `INGEST_TOKEN` 即可使用。
